@@ -48,7 +48,7 @@ jobs:
   #
   # A trusted publisher can only be added to a package that exists, so a package's first
   # version is published by hand, with the maintainer's 2FA, before the version pull request
-  # that releases it merges; `pack` or `publish` then skips it.
+  # that releases it merges; `pack` or `publish` then skips it, and `releases` tags it.
 
   # Writes the changesets nobody wrote by hand (statewalker/statewalker-ci's
   # scripts/release-changesets.mjs: a patch for every package whose packed files or published
@@ -124,7 +124,7 @@ jobs:
           pr-title: "chore: version packages"
 
   # Nothing pending (the version pull request was merged): packs every public package whose
-  # version is not on npm. No credentials.
+  # version is not on npm, and lists those whose version is (for `releases`). No credentials.
   pack:
     needs: version
     if: needs.version.outputs.pending == 'false'
@@ -133,6 +133,7 @@ jobs:
       contents: read
     outputs:
       any: ${{ steps.pack.outputs.any }}
+      on-npm: ${{ steps.pack.outputs.on-npm }}
     steps:
       - uses: actions/checkout@v7
 
@@ -154,12 +155,14 @@ jobs:
         id: pack
         run: |
           mkdir -p "$RUNNER_TEMP/out"
+          on_npm=()
           for dir in ./; do
             read -r name version private < <(node -p "const p=require('./${dir}package.json');[p.name,p.version,!!p.private].join(' ')")
             [ "$private" = true ] && continue
-            npm view "$name@$version" version >/dev/null 2>&1 && continue
+            if npm view "$name@$version" version >/dev/null 2>&1; then on_npm+=("$name@$version"); continue; fi
             (cd "$dir" && pnpm pack --pack-destination "$RUNNER_TEMP/out")
           done
+          echo "on-npm=${on_npm[*]}" >> "$GITHUB_OUTPUT"
           ls "$RUNNER_TEMP/out"/*.tgz >/dev/null 2>&1 && echo "any=true" >> "$GITHUB_OUTPUT" || echo "any=false" >> "$GITHUB_OUTPUT"
 
       - if: steps.pack.outputs.any == 'true'
@@ -278,6 +281,28 @@ jobs:
             gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && continue
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --notes "Published to npm."
           done < "$RUNNER_TEMP/on-npm"
+
+  # Tags the versions `pack` found already on npm, each as a GitHub release `<name>@<version>` on
+  # this commit, unless it has one. `publish` tags only what it packed, so without this job a
+  # version published by hand (a package's first version) would get no release: neither when
+  # nothing else is packed and `publish` is skipped, nor beside new versions. Publishes nothing;
+  # an existing release is left as it is, so a re-run creates no duplicate.
+  releases:
+    needs: pack
+    if: needs.pack.outputs.on-npm != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ON_NPM: ${{ needs.pack.outputs.on-npm }}
+        run: |
+          for tag in $ON_NPM; do
+            gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && continue
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --notes "Published to npm."
+          done
 
   # What this run published reaches the other repositories of the statewalker-release App's
   # installation as a `statewalker-published` dispatch; each dependent then moves its lockfile
